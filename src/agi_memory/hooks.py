@@ -173,6 +173,194 @@ def _clip(text: str, limit: int = _PREVIEW_CHARS) -> str:
     return text[:limit].rsplit(" ", 1)[0] + " ... (truncated -- inspect for full text)"
 
 
+# Whole startup block cap, in UTF-8 bytes. Claude Code shows only the first 2 KB inline.
+STARTUP_MAX_BYTES = 2000
+_ROLLUP_CHARS = 240
+# Newest daily rollups shown; more would fill the budget before the sessions.
+_DAILY_SHOWN = 2
+# Commit-history memories: bootstrapped or git-derived, not decisions.
+# Hit text is "#<id> [<tag>][<project>] <title>: <body>", so the title follows a "]".
+# Real hit text: "#258409 [bootstrapped from git history, unverified] ... Git commit 36b8a315 on ...".
+_COMMIT_NOISE = re.compile(
+    r"\[bootstrapped from git history"
+    r"|\bGit commit(?::\s|\s[0-9a-f]{7,40}\b)"  # "Git commit: <title>" or "Git commit <sha>"
+    r"|\bCommit [0-9a-f]{7,40}\b"
+)
+_COMMIT_REF = re.compile(r"(?i)\bcommit[:\s]+([0-9a-f]{7,40})\b")
+
+
+def _startup_budget() -> int:
+    try:
+        value = int(os.environ.get("AGI_MEMORY_STARTUP_MAX_BYTES") or STARTUP_MAX_BYTES)
+    except ValueError:
+        return STARTUP_MAX_BYTES
+    return value if value > 0 else STARTUP_MAX_BYTES
+
+
+def _precedent_lines(texts: List[str], limit: int = 3) -> List[str]:
+    """Up to `limit` precedent lines: no commit-history noise, one hit per commit sha."""
+    seen: set = set()
+    out: List[str] = []
+    for text in texts:
+        t = text.lstrip()
+        if _COMMIT_NOISE.search(t):
+            continue
+        ref = _COMMIT_REF.search(t)
+        if ref:
+            sha = ref.group(1).lower()[:7]
+            if sha in seen:
+                continue
+            seen.add(sha)
+        out.append(f"- {_clip(t)}")
+        if len(out) == limit:
+            break
+    return out
+
+
+def _joined_len(parts: List[str]) -> int:
+    return len("\n".join(parts).encode("utf-8"))
+
+
+def _fit_sections(head: List[str], sections: List[Tuple[Any, List[str]]],
+                  tail: List[str], max_bytes: int) -> str:
+    """Join head, sections (in priority order) and tail under max_bytes.
+
+    A section is a (make_header, lines) pair; make_header takes the kept line
+    count. Lines are dropped from the end, never cut. Head and tail always print.
+    """
+    parts = list(head)
+    for make_header, lines in sections:
+        if not lines:
+            continue
+        added: List[str] = []
+        for line in lines:
+            if added:
+                trial = added + [line]
+            else:
+                trial = ([make_header(len(lines))] if make_header else []) + [line]
+            if _joined_len(parts + trial + tail) > max_bytes:
+                break
+            added = trial
+        if added:
+            if make_header:
+                added[0] = make_header(len(added) - 1)  # a shorter count never breaks the cap
+            parts += added
+    return "\n".join(parts + tail)
+
+
+def _rollup_newest_first(summary: str) -> str:
+    """Collapse `## HH:MM | branch` entries to one line each, newest first.
+
+    Rollups are appended through the day, so the newest entry is the one that
+    matters; putting it first keeps it when the line is clipped.
+    """
+    chunks = re.split(r"^## ", summary or "", flags=re.M)
+    lead, entries = " ".join(chunks[0].split()), chunks[1:]
+    if not entries:
+        return _clip(lead)
+    parts = []
+    for chunk in reversed(entries):
+        marker, _, body = chunk.partition("\n")
+        parts.append(f"{' '.join(marker.replace('|', ' ').split())} {' '.join(body.split())}".strip())
+    return " ; ".join([*parts, *([lead] if lead else [])])
+
+
+def _sessions_header(count: int) -> str:
+    return "\n## Prior Session Briefing" if count == 1 else f"\n## Recent Sessions (Last {count})"
+
+
+# Words that mark a rollup entry as still open.
+# An open item: "open:" or "pending:" with the colon (not the plain words), or one of these words.
+_OPEN_ACTION = re.compile(r"(?i)\bopen:|\bpending:|\b(?:todo|blocked|rotate)\b")
+# Branch named by a rollup line: "## HH:MM | <branch> ..." or "HH:MM-HH:MM <branch> ...".
+_ROLLUP_BRANCH = re.compile(r"^(?:## )?\d{1,2}:\d{2}(?:-\d{1,2}:\d{2})?\s*\|?\s*([^\s:|]+)")
+_WORK_FILES = 8  # changed paths listed in Current Work; the rest count as "+N more"
+
+
+def _git_lines(args: List[str]) -> List[str]:
+    """Output lines of a git command run in the working directory; [] when git fails."""
+    try:
+        out = subprocess.run(["git", *args], cwd=os.getcwd(), capture_output=True, text=True,
+                             timeout=2, check=True, **hidden_subprocess_kwargs())
+    except Exception:
+        return []
+    return out.stdout.splitlines()
+
+
+def _current_branch() -> str:
+    lines = _git_lines(["rev-parse", "--abbrev-ref", "HEAD"])
+    return lines[0].strip() if lines else ""
+
+
+def _changed_paths() -> List[str]:
+    """Paths with uncommitted changes, as `git status --porcelain` names them."""
+    return [line[3:] for line in _git_lines(["status", "--porcelain"]) if len(line) > 3]
+
+
+def _branch_terms(branch: str, changed: List[str]) -> List[str]:
+    """Search words from the branch name ("feat/zebra-widget") and changed file stems."""
+    words = [*re.split(r"[/\-_]", branch), *(Path(p).stem for p in changed)]
+    return list(dict.fromkeys(w for w in words if len(w) > 2))
+
+
+def _rollup_entries(summary: str) -> List[List[str]]:
+    """Split a rollup into entries: a "## " header or a "HH:MM..." line starts one; other lines join the last."""
+    entries: List[List[str]] = []
+    for raw in (summary or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        starts = line.startswith("## ") or _ROLLUP_BRANCH.match(line) is not None or not entries
+        if starts:
+            entries.append([raw])
+        else:
+            entries[-1].append(raw)
+    return entries
+
+
+def _branch_rollup(summary: str, branch: str) -> str:
+    """Rollup text worth showing on `branch`: entries that name it, hold an open action, or name no branch."""
+    if not branch:
+        return summary
+    entries = _rollup_entries(summary)
+    matches = [_ROLLUP_BRANCH.match(e[0].strip()) for e in entries]
+    named = [i for i, m in enumerate(matches) if m is not None]
+    shown = {i for i in named
+             if matches[i].group(1) == branch or _OPEN_ACTION.search("\n".join(entries[i]))}
+    if named and not shown:  # every entry that names a branch is another branch's: drop the paragraph too
+        return ""
+    return "\n".join(line for i, entry in enumerate(entries)
+                     if matches[i] is None or i in shown for line in entry)
+
+
+def _branch_rollups(rollups: List[Dict[str, Any]], branch: str) -> List[Dict[str, Any]]:
+    """Rollups with only the entries for `branch`; a rollup with none is dropped."""
+    if not branch:
+        return list(rollups)
+    shown: List[Dict[str, Any]] = []
+    for r in rollups:
+        text = _branch_rollup(r.get("summary") or "", branch)
+        if text:
+            shown.append({**r, "summary": text})
+    return shown
+
+
+def _work_lines(branch: str, changed: List[str], sessions: List[Dict[str, Any]]) -> List[str]:
+    """Current Work: branch, uncommitted files, and the last useful session on this branch."""
+    if not branch:
+        return []
+    lines = [f"- Branch: `{branch}`"]
+    if changed:
+        more = f" +{len(changed) - _WORK_FILES} more" if len(changed) > _WORK_FILES else ""
+        lines.append(f"- Uncommitted: {', '.join(changed[:_WORK_FILES])}{more}")
+    last = next((s for s in sessions if s.get("git_branch") == branch
+                 and ((s.get("summary") or "").strip() or s.get("outcome", "unknown") != "unknown")), None)
+    if last:
+        detail = (last.get("summary") or last.get("goal") or "").strip()
+        lines.append(_clip(f"- Last session here: `{last['session_id']}` ({last['outcome']}) {detail}", 300))
+    return lines
+
+
 def hook_session_start(project: Optional[str] = None, reuse: bool = False) -> None:
     if _in_summarizer():
         return
@@ -189,13 +377,17 @@ def hook_session_start(project: Optional[str] = None, reuse: bool = False) -> No
     sid = payload.get("session_id") or None
     proj = project or detect_project()
     sys.path.insert(0, str(REPO_DIR))
+    branch = _current_branch()
+    changed = _changed_paths()
+    branch_sessions: List[Dict[str, Any]] = []
 
     pinned_blocks: List[Dict[str, Any]] = []
     recent_hits: List[str] = []
-    episodic_recap: str = ""
+    recent_sessions: List[Dict[str, Any]] = []
+    daily_rollups: List[Dict[str, Any]] = []
+    weekly_rollups: List[Dict[str, Any]] = []
     handoff_note: str = ""
     friction: str = ""
-    session_count: int = 0
 
     try:
         try:
@@ -221,17 +413,30 @@ def hook_session_start(project: Optional[str] = None, reuse: bool = False) -> No
 
         l1 = SessionLayer(project=proj)
         pinned_blocks = l1.get_pinned_blocks(project=proj)
-        hits = l1.search("architecture convention pattern decision rule invariant", limit=3)
+        # Over-fetch: commit-history hits are dropped in _precedent_lines, then 3 are kept.
+        hits = l1.search("architecture convention pattern decision rule invariant", limit=10)
         recent_hits = [h.text for h in hits]
+        # Search words from the branch and changed files go first; the generic query fills the rest.
+        terms = _branch_terms(branch, changed)
+        try:
+            branch_hits = [h.text for h in l1.search(" ".join(terms), limit=10)] if terms else []
+        except Exception:
+            branch_hits = []
+        recent_hits = list(dict.fromkeys([*branch_hits, *recent_hits]))
 
         try:
-            episodic_recap = ep.get_session_recap(project=proj)
             recent_sessions = ep.get_timeline(project=proj, limit=5)
-            session_count = len([s for s in recent_sessions if (s.get("summary") or "").strip() != "SKIP"])
         except Exception:
-            recent_sessions = ep.get_timeline(project=proj, limit=3)
-            session_count = len(recent_sessions)
-            episodic_recap = EpisodicLayer.format_briefing(recent_sessions)
+            recent_sessions = []
+        try:  # Current Work needs the last useful session on this branch, which may be older
+            branch_sessions = ep.get_timeline(project=proj, limit=20) if branch else []
+        except Exception:
+            branch_sessions = []
+        try:
+            daily_rollups = ep.get_rollups(project=proj, period_type="day", limit=_DAILY_SHOWN)
+            weekly_rollups = ep.get_rollups(project=proj, period_type="week", limit=4)
+        except Exception:
+            daily_rollups, weekly_rollups = [], []
         try:  # must never cost the session its registration below
             friction = EpisodicLayer.format_friction(ep.active_friction(project=proj))
         except Exception:
@@ -291,47 +496,46 @@ def hook_session_start(project: Optional[str] = None, reuse: bool = False) -> No
     except Exception:
         pass
 
-    if not pinned_blocks and not recent_hits and not episodic_recap and not friction and not fresh_line and not handoff_note:
+    session_entries = EpisodicLayer.session_entries(recent_sessions)
+    precedents = _precedent_lines(recent_hits)
+    friction_lines = friction.splitlines()
+    daily_shown = _branch_rollups(daily_rollups, branch)
+    work_lines = _work_lines(branch, changed, branch_sessions)
+    if not (work_lines or pinned_blocks or precedents or session_entries or daily_shown or weekly_rollups
+            or friction_lines or fresh_line or handoff_note):
         return
 
-    output: List[str] = []
-    output.append(f"<!-- AGENT_MEMORY_STARTUP_CONTEXT -->")
-    output.append(f"# Agent Memory: Active Context & Precedents ({proj})")
+    def _rollup_lines(rollups: List[Dict[str, Any]], weekly: bool = False) -> List[str]:
+        lines = EpisodicLayer.rollup_entries(rollups, weekly=weekly, summarize=_rollup_newest_first)
+        return [_clip(line, _ROLLUP_CHARS) for line in lines]
 
-    if handoff_note:
-        output.append("\n## Handoff Note")
-        output.append(handoff_note)
-
-    if episodic_recap:
-        header = "## Prior Session Briefing" if session_count == 1 else f"## Recent Sessions (Last {session_count})"
-        output.append(f"\n{header}")
-        output.append(episodic_recap)
-
-    if pinned_blocks:
-        output.append("\n## Pinned Core Memory (Active Invariants)")
-        for b in pinned_blocks:
-            k = b.get("block_key", "")
-            cat = b.get("category", "system")
-            c = b.get("content", "")
-            output.append(f"- **[{k}]** ({cat}): {c}")
-
-    if recent_hits:
-        output.append("\n## Top Project Precedents")
-        for h in recent_hits:
-            output.append(f"- {_clip(h)}")
-
-    if friction:
-        output.append("\n## Recurring Command Failures")
-        output.append(friction)
-
-    if fresh_line:
-        output.append("\n## Vault Sync")
-        output.append(f"- {fresh_line}")
-
-    output.append("\n*Query `memory_recall` (epistemic), `memory_timeline` (episodic), or `code_structure` (code graph) for additional context.*")
-    output.append(f"<!-- AGENT_MEMORY_STARTUP_CONTEXT_END -->")
-
-    print("\n".join(output))
+    pinned_lines = [
+        f"- **[{b.get('block_key', '')}]** ({b.get('category', 'system')}): {b.get('content', '')}"
+        for b in pinned_blocks
+    ]
+    head = [
+        "<!-- AGENT_MEMORY_STARTUP_CONTEXT -->",
+        f"# Agent Memory: Active Context & Precedents ({proj})",
+    ]
+    if handoff_note:  # consumed on read, so it prints whole; never dropped by the budget
+        head += ["\n## Handoff Note", *handoff_note.splitlines()]
+    tail = [
+        "\n*Query `memory_recall` (epistemic), `memory_timeline` (episodic), or `code_structure` (code graph) for additional context.*",
+        "<!-- AGENT_MEMORY_STARTUP_CONTEXT_END -->",
+    ]
+    # Priority order: highest value first. Lines that do not fit are dropped.
+    sections = [
+        (lambda n: "\n## Current Work", work_lines),
+        (lambda n: "\n## Pinned Core Memory (Active Invariants)", [_clip(l, 400) for l in pinned_lines]),
+        (_sessions_header, [text for ok, text in session_entries if ok]),
+        (lambda n: "\n## Daily Rollups (Past 2 Weeks)", _rollup_lines(daily_shown)),
+        (lambda n: "\n## Top Project Precedents", precedents),
+        (lambda n: "\n## Recurring Command Failures", friction_lines),
+        (lambda n: "\n## Other Recent Sessions", [text for ok, text in session_entries if not ok]),
+        (lambda n: "\n## Weekly Rollups (Older)", _rollup_lines(weekly_rollups, weekly=True)),
+        (lambda n: "\n## Vault Sync", [f"- {fresh_line}"] if fresh_line else []),
+    ]
+    print(_fit_sections(head, sections, tail, _startup_budget()))
 
 
 _PROMPT_RECALL_LIMIT = 3
@@ -357,21 +561,24 @@ def prompt_recall(prompt: str, project: Optional[str] = None, db_path: Optional[
     """
     try:
         from agi_memory.layers.session_layer import SessionLayer, STOPWORDS
-        from agi_memory.layers.episodic_layer import EpisodicLayer
+        from agi_memory.layers.episodic_layer import EpisodicLayer, _is_empty_session
     except ImportError:
         from layers.session_layer import SessionLayer, STOPWORDS
-        from layers.episodic_layer import EpisodicLayer
+        from layers.episodic_layer import EpisodicLayer, _is_empty_session
     text = prompt or ""
+    proj = project or detect_project()
+    # The project's own name, "memory" and "agent" sit in nearly every memory:
+    # sharing them says nothing about the prompt, so they never count as terms.
+    own = {w[:5] for w in re.findall(r"[a-z0-9]+", f"{proj} memory agent".lower())}
     # ponytail: 5-char prefixes stand in for stemming; FTS already stems the search itself.
     terms = {t[:5] for t in re.findall(r"[a-z0-9]+", text.lower())
-             if len(t) > 3 and t not in STOPWORDS and t not in _PROMPT_FILLER}
+             if len(t) > 3 and t not in STOPWORDS and t not in _PROMPT_FILLER and t[:5] not in own}
     # Harness-generated turns (a background task finishing, a local command's
     # output) arrive through the same prompt event; matching them injected
     # unrelated memories into a turn nobody typed.
     if len(terms) < 2 or text.lstrip().startswith("/") or _HARNESS_TURN.match(text):
         return ""
     need = min(4, max(2, -(-len(terms) // 4)))
-    proj = project or detect_project()
     def overlaps(hit_text: str) -> bool:
         return len(terms & {w[:5] for w in re.findall(r"[a-z0-9]+", hit_text.lower())}) >= need
 
@@ -390,7 +597,9 @@ def prompt_recall(prompt: str, project: Optional[str] = None, db_path: Optional[
             # file names (CLAUDE.md for "claude"), which says nothing about the work.
             if "Goal: (none) | Summary: (none)" in h.text:
                 continue
-            if overlaps(h.text):
+            # Same rule as the startup briefing: no summary and an unknown outcome
+            # says nothing. The hit carries no outcome field, so look the session up.
+            if overlaps(h.text) and not _is_empty_session(ep.get_session(h.ref) or {}):
                 sessions.append(f"- Past session: {_clip(h.text, 300)}")
             if len(sessions) == 2:
                 break
