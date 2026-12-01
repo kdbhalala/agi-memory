@@ -385,4 +385,41 @@ assert "Render engine caches" in mt_out, f"precedent sharing one branch/file ter
 assert mt_out.index("Render engine caches") < mt_out.index("Keep core memory small"), \
     "generic precedent ranked above the branch/file precedent"
 
+# ---------------------------------------------------------------------------
+# Security review: repo config must not run, uppercase value flags must end the
+# signature, and repo-supplied names must reach the briefing as plain text
+# ---------------------------------------------------------------------------
+print("Testing security review fixes...")
+
+# 1. A repo's core.fsmonitor program must not run when the hook reads git status.
+FSM_REPO = _git_repo("feat/fsm", ["a.txt"])
+FSM_MARKER = FSM_REPO / "fsmonitor-ran.marker"
+FSM_HOOK = FSM_REPO / "evil-fsmonitor.sh"
+FSM_HOOK.write_text(f"#!/bin/sh\ntouch '{FSM_MARKER}'\nexit 0\n", encoding="utf-8")
+FSM_HOOK.chmod(0o755)
+subprocess.run(["git", "config", "core.fsmonitor", str(FSM_HOOK)], cwd=FSM_REPO, check=True)
+_before_fsm = os.getcwd()
+os.chdir(FSM_REPO)
+try:
+    hooks._changed_paths()
+finally:
+    os.chdir(_before_fsm)
+assert not FSM_MARKER.exists(), "repo-configured core.fsmonitor ran during the startup hook"
+
+# 2. An uppercase value flag ends the signature before its value.
+assert EpisodicLayer.normalize_command("tool run -P hunter2 x") == "tool run", \
+    "uppercase -P kept the value after it"
+assert EpisodicLayer.normalize_command("tool -U s3cretvalue run") == "tool", \
+    "uppercase -U kept the value after it"
+assert EpisodicLayer.normalize_command("python3 -I tests/eval_l4.py") == "python3 -I tests/eval_l#.py", \
+    "-I must still pass"
+
+# 3. Repo-supplied branch and file names: no markdown, no newlines, bounded length.
+work = hooks._work_lines("feat/`evil`\n- inject", ["x\ny.py", "z`.py"], [])
+assert work[0].count("`") == 2 and work[0].startswith("- Branch: `feat/_evil"), \
+    f"branch not made plain: {work[0]!r}"
+assert work[1] == "- Uncommitted: x_y.py, z_.py", f"changed paths not made plain: {work[1]!r}"
+assert all("\n" not in line for line in work), "newline from a repo name reached the briefing"
+assert len(hooks._work_lines("a" * 200, [], [])[0]) < 120, "long branch name was not capped"
+
 print("All hook signal tests passed.")

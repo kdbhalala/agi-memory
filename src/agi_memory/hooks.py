@@ -280,7 +280,8 @@ _WORK_FILES = 8  # changed paths listed in Current Work; the rest count as "+N m
 def _git_lines(args: List[str]) -> List[str]:
     """Output lines of a git command run in the working directory; [] when git fails."""
     try:
-        out = subprocess.run(["git", *args], cwd=os.getcwd(), capture_output=True, text=True,
+        # A cloned repo can set core.fsmonitor to a program; git would run it here.
+        out = subprocess.run(["git", "-c", "core.fsmonitor=false", *args], cwd=os.getcwd(), capture_output=True, text=True,
                              timeout=2, check=True, **hidden_subprocess_kwargs())
     except Exception:
         return []
@@ -345,14 +346,23 @@ def _branch_rollups(rollups: List[Dict[str, Any]], branch: str) -> List[Dict[str
     return shown
 
 
+_PLAIN_NAME = re.compile(r"[^A-Za-z0-9_./+@-]")
+
+
+def _plain(name: str, limit: int = 80) -> str:
+    """A repo-supplied name as plain text: no markdown, no newlines, bounded length."""
+    return _PLAIN_NAME.sub("_", name)[:limit]
+
+
 def _work_lines(branch: str, changed: List[str], sessions: List[Dict[str, Any]]) -> List[str]:
     """Current Work: branch, uncommitted files, and the last useful session on this branch."""
     if not branch:
         return []
-    lines = [f"- Branch: `{branch}`"]
+    lines = [f"- Branch: `{_plain(branch)}`"]
     if changed:
         more = f" +{len(changed) - _WORK_FILES} more" if len(changed) > _WORK_FILES else ""
-        lines.append(f"- Uncommitted: {', '.join(changed[:_WORK_FILES])}{more}")
+        names = ", ".join(_plain(p) for p in changed[:_WORK_FILES])
+        lines.append(f"- Uncommitted: {names}{more}")
     last = next((s for s in sessions if s.get("git_branch") == branch
                  and ((s.get("summary") or "").strip() or s.get("outcome", "unknown") != "unknown")), None)
     if last:

@@ -54,7 +54,9 @@ FRICTION_CLEAR_AFTER = 2
 _SIG_WORD = re.compile(r"^[A-Za-z0-9_][\w./,#%+-]{0,59}$")
 _SIG_FLAG = re.compile(r"^(-[A-Za-z]{1,2}|--[a-z][a-z-]{0,30})$")  # `python3 -I script.py`: -I is a flag
 _SIG_SECRET = re.compile(r"(?i)pass|pwd|token|secret|key|auth|cred|bearer|header|user|login")
-_SIG_VALUE_FLAG = frozenset({"-p", "-u", "-H", "-a", "-k", "-e"})  # flags whose next arg is often a secret
+# Lowercase, matched with .lower(): a flag in this set ends the signature, so its value is never kept.
+# Case-insensitive, so -P/-U/-H count too. Extra stops only shorten a signature.
+_SIG_VALUE_FLAG = frozenset({"-p", "-u", "-h", "-a", "-k", "-e", "-w", "-t"})
 # Commands whose exit 1 means "no" (no match, files differ, test false).
 _EXIT1_IS_ANSWER = frozenset({"grep", "rg", "egrep", "fgrep", "diff", "cmp", "test", "[", "git-diff"})
 
@@ -732,7 +734,7 @@ class EpisodicLayer(MemoryLayer):
                 # Absolute path: its last two parts name the script, the rest is noise.
                 t = "/".join([p for p in t.split("/") if p][-2:])
             if t.startswith("-"):
-                ok = bool(_SIG_FLAG.match(t)) and not _SIG_SECRET.search(t) and t not in _SIG_VALUE_FLAG
+                ok = bool(_SIG_FLAG.match(t)) and not _SIG_SECRET.search(t) and t.lower() not in _SIG_VALUE_FLAG
             else:
                 # Short words (`1,5p`) and paths are not credentials; long
                 # mixed tokens may be. ponytail: a random secret shaped like a
