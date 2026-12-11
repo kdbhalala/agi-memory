@@ -8,6 +8,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-11
+
+### Added
+- **Budgeted startup briefing (`STARTUP_MAX_BYTES = 2000`, `AGI_MEMORY_STARTUP_MAX_BYTES`).**
+  `hook_session_start` in `src/agi_memory/hooks.py` caps the startup context block at
+  2,000 UTF-8 bytes by filling sections in priority order (`Current Work`, `Pinned Core Memory`,
+  recent sessions, `Daily Rollups`, `Top Project Precedents`, `Recurring Command Failures`,
+  other recent sessions, `Weekly Rollups`, `Vault Sync`) and dropping trailing lines that
+  do not fit, while always printing the `Handoff Note` in full.
+- **`Current Work` section and branch/file-filtered precedents.** `hook_session_start`
+  surfaces the active git branch, up to 8 uncommitted file paths, and the last useful
+  session on that branch. Precedents are queried from the branch name and changed file
+  names first, dropping commit-history noise and duplicate commit SHAs. Daily rollups
+  keep entries for the current branch or entries with open actions, formatted newest-first.
+  `prompt_recall` excludes the project name, `"memory"`, and `"agent"` from search terms
+  and skips empty sessions with an `unknown` outcome. Added `tests/test_hook_signal.py`.
+
+### Fixed
+- **Empty session filtering and friction signature normalization.** `EpisodicLayer.session_entries`
+  and `EpisodicLayer.rollup_entries` extract briefing formatting for reuse by `hooks.py` and
+  omit sessions with no summary and an `unknown` outcome. `EpisodicLayer.normalize_command`
+  preserves binary version digits (e.g. `python3` instead of `python#`), retains the last
+  two path components of absolute script paths, and allows uppercase single-letter flags
+  such as `-I`.
+- **Config-path override test environment restoration.** `tests/test_offline.py` saves and
+  restores pre-existing environment variables (such as `CLAUDE_CONFIG_DIR`) in the
+  `_env_overrides` check instead of deleting them in `finally`.
+
+### Security
+- **Disable repo-configured `core.fsmonitor` in startup hooks.** `hooks._git_lines` runs
+  `git` with `-c core.fsmonitor=false` so a cloned repository cannot execute a program
+  when the startup hook checks repository status.
+- **Sanitize repo-supplied names and case-insensitive secret-flag stopping.** `hooks._plain`
+  replaces unsafe characters (such as backticks and newlines) with `_` and caps branch and
+  file names at 80 characters in `Current Work`. `EpisodicLayer.normalize_command` matches
+  `_SIG_VALUE_FLAG` case-insensitively (adding `-w` and `-t`), so uppercase flags like
+  `-P` and `-U` terminate friction signatures before their argument values.
+
 ## [0.16.0] - 2026-11-20
 
 ### Added
