@@ -4,7 +4,7 @@ class AgiMemory < Formula
   desc "Turnkey zero-dependency four-pillar cognitive memory framework for AI coding assistants"
   homepage "https://github.com/kdbhalala/agi-memory"
   url "https://github.com/kdbhalala/agi-memory/archive/refs/tags/v0.17.0.tar.gz"
-  sha256 "7e734203cd4efa0d94c4681f5afcc847e9174d250bece6336dcee64edd8ab2ef"
+  sha256 "9b426bd07970de26f19e5128340f5fb5aec7ea2e3748d3186201b71d6b63fef2"
   license "MIT"
   head "https://github.com/kdbhalala/agi-memory.git", branch: "main"
 
