@@ -179,6 +179,7 @@ with tempfile.TemporaryDirectory() as tmp_dir:
     for tname, env_var in _env_overrides.items():
         tool = integrate.INTEGRATION_MAP[tname]
         base_cfg = str(tool.get_config_path("user"))
+        prev_val = os.environ.get(env_var)
         os.environ[env_var] = fake_home
         try:
             moved_cfg = str(tool.get_config_path("user"))
@@ -188,7 +189,10 @@ with tempfile.TemporaryDirectory() as tmp_dir:
             if rules is not None and str(rules).startswith(str(Path.home())) and tname != "claude":
                 pass  # project-scope-only rules files legitimately stay outside the tool home
         finally:
-            del os.environ[env_var]
+            if prev_val is None:
+                os.environ.pop(env_var, None)
+            else:
+                os.environ[env_var] = prev_val
         assert str(tool.get_config_path("user")) == base_cfg, f"{tname}: env leak"
 
 import re as _re_mod

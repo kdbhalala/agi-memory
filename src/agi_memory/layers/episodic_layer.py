@@ -52,9 +52,11 @@ FRICTION_CLEAR_AFTER = 2
 # subcommand/path word, or a short lowercase flag whose name names no secret.
 # The first token that fits neither ends the signature.
 _SIG_WORD = re.compile(r"^[A-Za-z0-9_][\w./,#%+-]{0,59}$")
-_SIG_FLAG = re.compile(r"^(-[a-z]{1,2}|--[a-z][a-z-]{0,30})$")
+_SIG_FLAG = re.compile(r"^(-[A-Za-z]{1,2}|--[a-z][a-z-]{0,30})$")  # `python3 -I script.py`: -I is a flag
 _SIG_SECRET = re.compile(r"(?i)pass|pwd|token|secret|key|auth|cred|bearer|header|user|login")
-_SIG_VALUE_FLAG = frozenset({"-p", "-u", "-H", "-a", "-k", "-e"})  # flags whose next arg is often a secret
+# Lowercase, matched with .lower(): a flag in this set ends the signature, so its value is never kept.
+# Case-insensitive, so -P/-U/-H count too. Extra stops only shorten a signature.
+_SIG_VALUE_FLAG = frozenset({"-p", "-u", "-h", "-a", "-k", "-e", "-w", "-t"})
 # Commands whose exit 1 means "no" (no match, files differ, test false).
 _EXIT1_IS_ANSWER = frozenset({"grep", "rg", "egrep", "fgrep", "diff", "cmp", "test", "[", "git-diff"})
 
@@ -188,6 +190,11 @@ def _apply_budget(text: str, max_bytes: int | None = None) -> str:
     avail = max(0, max_bytes - len(indicator.encode("utf-8")))
     truncated = encoded[:avail].decode("utf-8", errors="ignore")
     return truncated + indicator
+
+
+def _is_empty_session(s: Dict[str, Any]) -> bool:
+    """No summary and no recorded outcome: says nothing about the work."""
+    return not (s.get("summary") or "").strip() and (s.get("outcome") or "unknown").lower() == "unknown"
 
 
 class EpisodicLayer(MemoryLayer):
@@ -717,12 +724,17 @@ class EpisodicLayer(MemoryLayer):
         # Three args, not two: `sed -n 1,5p <file>` failing on five different
         # files is five facts, and two args merged them into one false one.
         head = [toks[0].split("/")[-1]]
-        for t in toks[1:4]:
-            # A signature is shown at session start and written to MEMORY.md,
-            # so only tokens that cannot hold a secret are kept (see _SIG_*).
+        args = 0
+        seen_positional = False  # the first script or subcommand is kept even after flags
+        for t in toks[1:]:
+            if args >= 6 or (args >= 3 and seen_positional):
+                break
             t = t.strip("'\"")
+            if t.startswith("/"):
+                # Absolute path: its last two parts name the script, the rest is noise.
+                t = "/".join([p for p in t.split("/") if p][-2:])
             if t.startswith("-"):
-                ok = bool(_SIG_FLAG.match(t)) and not _SIG_SECRET.search(t) and t not in _SIG_VALUE_FLAG
+                ok = bool(_SIG_FLAG.match(t)) and not _SIG_SECRET.search(t) and t.lower() not in _SIG_VALUE_FLAG
             else:
                 # Short words (`1,5p`) and paths are not credentials; long
                 # mixed tokens may be. ponytail: a random secret shaped like a
@@ -730,10 +742,13 @@ class EpisodicLayer(MemoryLayer):
                 # through redact_command, so this is the second line, not the only one.
                 path = re.fullmatch(r"[\w.-]+(/[\w.-]+)+", t) is not None
                 ok = bool(_SIG_WORD.match(t)) and (len(t) < 16 or path or not _looks_like_credential(t))
+                seen_positional = seen_positional or ok
             if not ok:
                 break
             head.append(t)
-        head = [re.sub(r"\d+", "#", t.strip("'\"")) for t in head]
+            args += 1
+        # Digits become "#" in arguments only: "python3" is the binary, not "python#".
+        head = [head[0]] + [re.sub(r"\d+", "#", t) for t in head[1:]]
         return " ".join(head)[:120]
 
     def upsert_imported(self, session_id: str, project: str, goal: str = "",
@@ -1417,23 +1432,14 @@ class EpisodicLayer(MemoryLayer):
         return line
 
     @staticmethod
-    def format_briefing(
-        sessions: List[Dict[str, Any]],
-        daily_rollups: Optional[List[Dict[str, Any]]] = None,
-        weekly_rollups: Optional[List[Dict[str, Any]]] = None,
-        max_bytes: Optional[int] = None,
-    ) -> str:
-        """Format recent sessions and rollups into a compact briefing for session-start."""
-        valid_sessions = [
+    def session_entries(sessions: List[Dict[str, Any]]) -> list[tuple[bool, str]]:
+        """(has_summary, text) per session worth showing. Skips SKIP and empty unknown sessions."""
+        valid = [
             s for s in (sessions or [])
-            if (s.get("summary") or "").strip() != "SKIP"
+            if (s.get("summary") or "").strip() != "SKIP" and not _is_empty_session(s)
         ]
-
-        if not valid_sessions and not daily_rollups and not weekly_rollups:
-            return ""
-
-        lines = []
-        for idx, s in enumerate(valid_sessions):
+        entries: list[tuple[bool, str]] = []
+        for idx, s in enumerate(valid):
             sid = s.get("session_id", "previous")
             summary = (s.get("summary") or "").strip()
             goal = s.get("goal") or "General development"
@@ -1450,25 +1456,47 @@ class EpisodicLayer(MemoryLayer):
             label = "Last Session" if idx == 0 else "Prior Session"
 
             if summary:
-                lines.append(f"- **{label} (`{sid}`, {outcome}{dur_str})**: {summary}{tf_str}{cm_str}")
+                text = f"- **{label} (`{sid}`, {outcome}{dur_str})**: {summary}{tf_str}{cm_str}"
             else:
-                lines.append(f"- **{label} (`{sid}`, {outcome}{dur_str})**: {goal} -> Work in progress{tf_str}{cm_str}")
+                text = f"- **{label} (`{sid}`, {outcome}{dur_str})**: {goal} -> Work in progress{tf_str}{cm_str}"
 
-            if outcome in NOT_RESUMABLE:
-                if outcome == "unknown" and origin == "agent-inferred":
-                    pass
-                elif outcome in _RESUME_WARNING:
-                    lines.append(f"  - {_RESUME_WARNING[outcome]}")
+            if outcome in NOT_RESUMABLE and not (outcome == "unknown" and origin == "agent-inferred") \
+                    and outcome in _RESUME_WARNING:
+                text += f"\n  - {_RESUME_WARNING[outcome]}"
+            entries.append((bool(summary), text))
+        return entries
 
+    @staticmethod
+    def rollup_entries(rollups: Optional[List[Dict[str, Any]]], weekly: bool = False,
+                       summarize: Any = str) -> list[str]:
+        """One line per rollup. The session count is printed only when it is above 0."""
+        out: list[str] = []
+        for r in rollups or []:
+            n = r.get("session_count") or 0
+            count = f" ({n} sessions)" if n else ""
+            name = f"Week {r['period_key']}" if weekly else r["period_key"]
+            out.append(f"- **{name}{count}**: {summarize(r['summary'])}")
+        return out
+
+    @staticmethod
+    def format_briefing(
+        sessions: List[Dict[str, Any]],
+        daily_rollups: Optional[List[Dict[str, Any]]] = None,
+        weekly_rollups: Optional[List[Dict[str, Any]]] = None,
+        max_bytes: Optional[int] = None,
+    ) -> str:
+        """Format recent sessions and rollups into a compact briefing for session-start."""
+        entries = [text for _, text in EpisodicLayer.session_entries(sessions)]
+        if not entries and not daily_rollups and not weekly_rollups:
+            return ""
+
+        lines = list(entries)
         if daily_rollups:
             lines.append("\n### Daily Rollups (Past 2 Weeks)")
-            for r in daily_rollups:
-                lines.append(f"- **{r['period_key']} ({r.get('session_count', 0)} sessions)**: {r['summary']}")
-
+            lines += EpisodicLayer.rollup_entries(daily_rollups)
         if weekly_rollups:
             lines.append("\n### Weekly Rollups (Older)")
-            for r in weekly_rollups:
-                lines.append(f"- **Week {r['period_key']} ({r.get('session_count', 0)} sessions)**: {r['summary']}")
+            lines += EpisodicLayer.rollup_entries(weekly_rollups, weekly=True)
 
         result = "\n".join(lines).strip()
         if max_bytes and max_bytes > 0:

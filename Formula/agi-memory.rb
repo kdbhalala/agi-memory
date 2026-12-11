@@ -3,7 +3,7 @@ class AgiMemory < Formula
 
   desc "Turnkey zero-dependency four-pillar cognitive memory framework for AI coding assistants"
   homepage "https://github.com/kdbhalala/agi-memory"
-  url "https://github.com/kdbhalala/agi-memory/archive/refs/tags/v0.16.0.tar.gz"
+  url "https://github.com/kdbhalala/agi-memory/archive/refs/tags/v0.17.0.tar.gz"
   sha256 "7e734203cd4efa0d94c4681f5afcc847e9174d250bece6336dcee64edd8ab2ef"
   license "MIT"
   head "https://github.com/kdbhalala/agi-memory.git", branch: "main"
@@ -15,7 +15,7 @@ class AgiMemory < Formula
   end
 
   test do
-    assert_match "agi-memory 0.16.0", shell_output("#{bin}/agi-memory --version")
+    assert_match "agi-memory 0.17.0", shell_output("#{bin}/agi-memory --version")
     assert_match "Turnkey integration tool", shell_output("#{bin}/agi-integrate --help")
     assert_match "Recall from agent session", shell_output("#{bin}/agi-recall --help")
   end
