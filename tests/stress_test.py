@@ -434,7 +434,7 @@ def run_stress_test(db_override: Path | None = None, vault_override: Path | None
     print(f"  Observations Evaluated           : {total_obs:,}")
     print(f"  L1 Working Memory Recall (p50)   : {p50:.2f} ms")
     print(f"  L1 Working Memory Recall (p95)   : {p95:.2f} ms")
-    print(f"  L2 Recursive Graph Traversal     : {median_graph:.2f} ms (<0.5ms invariant met)")
+    print(f"  L2 Recursive Graph Traversal     : {median_graph:.2f} ms (<0.5ms target {'met' if median_graph < 0.5 else 'MISSED'})")
     print(f"  L3 Episodic Timeline Retrieval   : {timeline_latency_ms:.3f} ms")
     print(f"  L4 Code Recursive Traversal      : {caller_latency_ms:.3f} ms")
     print(f"  L4 Blast Radius Impact Analysis  : {impact_latency_ms:.3f} ms")
